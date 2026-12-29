@@ -1,0 +1,111 @@
+#include <WiFi.h>
+#include <AsyncTCP.h>
+#include <ESPAsyncWebServer.h>
+
+// ====== الإعدادات ======
+const char* ssid = "ESP32_Meter";
+const char* password = "12345678"; // 8 أحرف على الأقل
+
+// القنوات
+#define PIN_HIGH_SENS 34 // قناة حساسية عالية (ADC1_CH6)
+#define PIN_MED_SENS 35 // قناة حساسية متوسطة (ADC1_CH7)
+#define DIVIDER_RATIO 2.0 // مقسم الجهد 1:1 → القياس × 2
+
+// المعايرة
+#define VREF 3.30
+#define ADC_MAX 4095.0
+#define AVG_SAMPLES 16 // متوسط متحرك لزيادة الدقة
+
+AsyncWebServer server(80);
+AsyncWebSocket ws("/ws");
+
+// ====== واجهة الويب (خفيفة بدون مكتبات خارجية) ======
+const char index_html[] PROGMEM = R"rawliteral(
+<!DOCTYPE html><html lang="ar" dir="rtl"><head>
+<meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>مقياس الفلتية ESP32</title>
+<style>
+{box-sizing:border-box;margin:0;padding:0}
+body{font-family:Tahoma;background:#0d1117;color:#c9d1d9;padding:10px}
+h2{text-align:center;color:#58a6ff;margin-bottom:10px}
+.card{background:#161b22;border:1px solid #30363d;border-radius:10px;padding:12px;margin-bottom:12px}
+.val{font-size:26px;font-weight:bold;text-align:center}
+.ch1 .val{color:#f85149}.ch2 .val{color:#3fb950}
+.unit{font-size:15px;color:#8b949e}
+canvas{width:100%;height:160px;background:#010409;border-radius:6px;display:block}
+</style></head><body>
+<h2>⚡ مقياس الفلتية المزدوج - ESP32</h2>
+<div class="card ch1"><canvas id="c1"></canvas><div class="val" id="v1">--.--- <span class="unit">V</span></div></div>
+<div class="card ch2"><canvas id="c2"></canvas><div class="val" id="v2">--.--- <span class="unit">V</span></div></div>
+<script>
+const N=200, d1=new Array(N).fill(null), d2=new Array(N).fill(null);
+let g1,g2;
+function setupCtx(id){const c=document.getElementById(id);
+c.width=c.offsetWidth2;c.height=320;return c.getContext('2d');}
+function draw(ctx,data,color){
+const W=ctx.canvas.width,H=ctx.canvas.height;
+ctx.clearRect(0,0,W,H);
+// شبكة
+ctx.strokeStyle='#21262d';ctx.lineWidth=1;ctx.beginPath();
+for(let i=1;i<5;i++){ctx.moveTo(0,Hi/5);ctx.lineTo(W,Hi/5);}
+for(let i=1;i<10;i++){ctx.moveTo(Wi/10,0);ctx.lineTo(Wi/10,H);}
+ctx.stroke();
+ctx.strokeStyle=color;ctx.lineWidth=3;ctx.lineJoin='round';ctx.beginPath();
+let started=false;
+data.forEach((v,i)=>{if(v===null)return;
+const x=i/(N-1)W, y=H-(v/3.3)H0.9-H0.05;
+started?ctx.lineTo(x,y):ctx.moveTo(x,y);started=true;});
+ctx.stroke();
+// نقطة النهاية
+const last=[...data].reverse().find(v=>v!==null);
+if(last!==undefined){const x=W,y=H-(last/3.3)H0.9-H*0.05;
+ctx.fillStyle='#fff';ctx.beginPath();ctx.arc(x,y,6,0,7);ctx.fill();}
+}
+const ws=new WebSocket('ws://'+location.host+'/ws');
+ws.onmessage=e=>{const[j1,j2]=e.data.split(',').map(Number);
+d1.push(j1);d1.shift();d2.push(j2);d2.shift();
+document.getElementById('v1').innerHTML=j1.toFixed(3)+' <span class="unit">V</span>';
+document.getElementById('v2').innerHTML=j2.toFixed(3)+' <span class="unit">V</span>';
+draw(g1,d1,'#f85149');draw(g2,d2,'#3fb950');};
+window.onload=()=>{g1=setupCtx('c1');g2=setupCtx('c2');};
+</script></body></html>
+)rawliteral";
+
+// ====== قراءة ADC بدقة عالية (متوسط متحرك) ======
+float readADC(int pin, float ratio){
+uint32_t sum = 0;
+for(int i=0;i<AVG_SAMPLES;i++) sum += analogRead(pin);
+return (sum / (float)AVG_SAMPLES) * (VREF / ADC_MAX) * ratio;
+}
+
+void onWsEvent(AsyncWebSocket *s, AsyncWebSocketClient *c,
+AwsEventType type, void *arg, uint8_t *data, size_t len){
+if(type == WS_EVT_CONNECT) c->text("connected");
+}
+
+void setup(){
+Serial.begin(115200);
+analogSetAttenuation(ADC_11db); // مدى كامل تقريباً 0–3.1V
+analogReadResolution(12); // دقة 12 بت
+
+WiFi.softAP(ssid, password);
+Serial.print("IP: "); Serial.println(WiFi.softAPIP());
+
+ws.onEvent(onWsEvent);
+server.addHandler(&ws);
+server.on("/", HTTP_GET, [](AsyncWebServerRequest *r){
+r->send_P(200, "text/html", index_html);
+});
+server.begin();
+}
+
+void loop(){
+float v1 = readADC(PIN_HIGH_SENS, 1.0);
+float v2 = readADC(PIN_MED_SENS, DIVIDER_RATIO);
+
+char buf[24];
+snprintf(buf, sizeof(buf), "%.3f,%.3f", v1, v2);
+ws.textAll(buf); // بث لجميع المتصلين
+
+delay(50); // 20 تحديث/ثانية
+}

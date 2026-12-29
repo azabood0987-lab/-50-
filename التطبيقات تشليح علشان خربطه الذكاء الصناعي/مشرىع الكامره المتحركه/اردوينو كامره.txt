@@ -1,0 +1,242 @@
+#include <RCSwitch.h>
+#include <EEPROM.h>
+
+#define DATA_PIN 4
+#define LED_PIN 2
+
+RCSwitch mySwitch = RCSwitch();
+
+// ============ الإعدادات (محفوظة في EEPROM) ============
+char addressCode[9] = "01F00FFF";
+char bitsUp[5] = "1000";
+char bitsDown[5] = "0100";
+char bitsLeft[5] = "0010";
+char bitsRight[5] = "0001";
+int pulseLength = 350;
+int repeatTransmit = 2;
+int txIntervalMs = 25;
+
+// ============ الحالة ============
+String activeCommand = "";
+uint32_t lastSend = 0;
+
+// ============ تخطيط EEPROM ============
+const uint8_t ADDR_MAGIC = 0;
+const uint8_t ADDR_PULSE = 1; // 2 bytes
+const uint8_t ADDR_REPEAT = 3;
+const uint8_t ADDR_TXINT = 4; // 2 bytes
+const uint8_t ADDR_ADDRCODE = 6; // 9 bytes
+const uint8_t ADDR_UP = 15; // 5 bytes
+const uint8_t ADDR_DOWN = 20; // 5 bytes
+const uint8_t ADDR_LEFT = 25; // 5 bytes
+const uint8_t ADDR_RIGHT = 30; // 5 bytes
+const uint8_t MAGIC_VALUE = 0x5A;
+
+// ============ حفظ/تحميل الإعدادات ============
+void saveConfig() {
+EEPROM.write(ADDR_MAGIC, MAGIC_VALUE);
+EEPROM.put(ADDR_PULSE, pulseLength);
+EEPROM.write(ADDR_REPEAT, (uint8_t)repeatTransmit);
+EEPROM.put(ADDR_TXINT, txIntervalMs);
+for (int i = 0; i < 9; i++) EEPROM.write(ADDR_ADDRCODE + i, addressCode[i]);
+for (int i = 0; i < 5; i++) EEPROM.write(ADDR_UP + i, bitsUp[i]);
+for (int i = 0; i < 5; i++) EEPROM.write(ADDR_DOWN + i, bitsDown[i]);
+for (int i = 0; i < 5; i++) EEPROM.write(ADDR_LEFT + i, bitsLeft[i]);
+for (int i = 0; i < 5; i++) EEPROM.write(ADDR_RIGHT + i, bitsRight[i]);
+}
+
+void loadConfig() {
+if (EEPROM.read(ADDR_MAGIC) != MAGIC_VALUE) {
+saveConfig(); // أول تشغيل → احفظ الافتراضيات
+return;
+}
+EEPROM.get(ADDR_PULSE, pulseLength);
+repeatTransmit = EEPROM.read(ADDR_REPEAT);
+EEPROM.get(ADDR_TXINT, txIntervalMs);
+for (int i = 0; i < 9; i++) addressCode[i] = EEPROM.read(ADDR_ADDRCODE + i);
+for (int i = 0; i < 5; i++) bitsUp[i] = EEPROM.read(ADDR_UP + i);
+for (int i = 0; i < 5; i++) bitsDown[i] = EEPROM.read(ADDR_DOWN + i);
+for (int i = 0; i < 5; i++) bitsLeft[i] = EEPROM.read(ADDR_LEFT + i);
+for (int i = 0; i < 5; i++) bitsRight[i] = EEPROM.read(ADDR_RIGHT + i);
+
+addressCode[8] = '\0';
+bitsUp[4] = '\0'; bitsDown[4] = '\0';
+bitsLeft[4] = '\0'; bitsRight[4] = '\0';
+
+pulseLength = constrain(pulseLength, 100, 1000);
+repeatTransmit = constrain(repeatTransmit, 1, 10);
+txIntervalMs = constrain(txIntervalMs, 10, 100);
+}
+
+void applyRfSettings() {
+mySwitch.setProtocol(1);
+mySwitch.setPulseLength(pulseLength);
+mySwitch.setRepeatTransmit(repeatTransmit);
+}
+
+// ============ الإرسال الفعلي ============
+void transmitDirection() {
+const char* bits = NULL;
+if (activeCommand == "UP") bits = bitsUp;
+else if (activeCommand == "DOWN") bits = bitsDown;
+else if (activeCommand == "LEFT") bits = bitsLeft;
+else if (activeCommand == "RIGHT") bits = bitsRight;
+else return;
+
+char frame[13];
+strcpy(frame, addressCode);
+strcat(frame, bits);
+
+digitalWrite(LED_PIN, HIGH);
+mySwitch.sendTriState(frame);
+digitalWrite(LED_PIN, LOW);
+}
+
+// ============ إرسال الإعدادات للـ Python ============
+void sendConfig() {
+Serial.print(F("CFG:"));
+Serial.print(addressCode); Serial.print(',');
+Serial.print(bitsUp); Serial.print(',');
+Serial.print(bitsDown); Serial.print(',');
+Serial.print(bitsLeft); Serial.print(',');
+Serial.print(bitsRight); Serial.print(',');
+Serial.print(pulseLength); Serial.print(',');
+Serial.print(repeatTransmit); Serial.print(',');
+Serial.println(txIntervalMs);
+}
+
+// ============ التحقق من صحة المدخلات ============
+bool validBits(const String& s) {
+if (s.length() != 4) return false;
+for (int i = 0; i < 4; i++) {
+char c = s[i];
+if (c != '0' && c != '1' && c != 'F' && c != 'f') return false;
+}
+return true;
+}
+
+bool validAddr(const String& s) {
+if (s.length() != 8) return false;
+for (int i = 0; i < 8; i++) {
+char c = s[i];
+if (!((c >= '0' && c <= '9') || (c >= 'A' && c <= 'F') || (c >= 'a' && c <= 'f')))
+return false;
+}
+return true;
+}
+
+// ============ معالجة الأوامر ============
+void processCommand(String cmd) {
+cmd.trim();
+cmd.toUpperCase();
+
+if (cmd.startsWith("MOVE:")) {
+String dir = cmd.substring(5);
+if (dir == "UP" || dir == "DOWN" || dir == "LEFT" || dir == "RIGHT") {
+activeCommand = dir;
+Serial.print(F("OK:MOVE:")); Serial.println(dir);
+} else Serial.println(F("ERR:BAD_DIR"));
+}
+else if (cmd == "STOP") {
+activeCommand = "";
+Serial.println(F("OK:STOP"));
+}
+else if (cmd == "GET_CONFIG") {
+sendConfig();
+}
+else if (cmd.startsWith("SET_ADDR:")) {
+String v = cmd.substring(9);
+if (validAddr(v)) { v.toCharArray(addressCode, 9); saveConfig(); Serial.println(F("OK:SET_ADDR")); }
+else Serial.println(F("ERR:BAD_ADDR"));
+}
+else if (cmd.startsWith("SET_UP:")) {
+String v = cmd.substring(7);
+if (validBits(v)) { v.toCharArray(bitsUp, 5); saveConfig(); Serial.println(F("OK:SET_UP")); }
+else Serial.println(F("ERR:BAD_BITS"));
+}
+else if (cmd.startsWith("SET_DOWN:")) {
+String v = cmd.substring(9);
+if (validBits(v)) { v.toCharArray(bitsDown, 5); saveConfig(); Serial.println(F("OK:SET_DOWN")); }
+else Serial.println(F("ERR:BAD_BITS"));
+}
+else if (cmd.startsWith("SET_LEFT:")) {
+String v = cmd.substring(9);
+if (validBits(v)) { v.toCharArray(bitsLeft, 5); saveConfig(); Serial.println(F("OK:SET_LEFT")); }
+else Serial.println(F("ERR:BAD_BITS"));
+}
+else if (cmd.startsWith("SET_RIGHT:")) {
+String v = cmd.substring(10);
+if (validBits(v)) { v.toCharArray(bitsRight, 5); saveConfig(); Serial.println(F("OK:SET_RIGHT")); }
+else Serial.println(F("ERR:BAD_BITS"));
+}
+else if (cmd.startsWith("SET_PULSE:")) {
+int v = cmd.substring(10).toInt();
+if (v >= 100 && v <= 1000) { pulseLength = v; saveConfig(); applyRfSettings(); Serial.println(F("OK:SET_PULSE")); }
+else Serial.println(F("ERR:BAD_PULSE"));
+}
+else if (cmd.startsWith("SET_REPEAT:")) {
+int v = cmd.substring(11).toInt();
+if (v >= 1 && v <= 10) { repeatTransmit = v; saveConfig(); applyRfSettings(); Serial.println(F("OK:SET_REPEAT")); }
+else Serial.println(F("ERR:BAD_REPEAT"));
+}
+else if (cmd.startsWith("SET_INTERVAL:")) {
+int v = cmd.substring(13).toInt();
+if (v >= 10 && v <= 100) { txIntervalMs = v; saveConfig(); Serial.println(F("OK:SET_INTERVAL")); }
+else Serial.println(F("ERR:BAD_INTERVAL"));
+}
+else if (cmd == "RESET_CONFIG") {
+strcpy(addressCode, "01F00FFF");
+strcpy(bitsUp, "1000");
+strcpy(bitsDown, "0100");
+strcpy(bitsLeft, "0010");
+strcpy(bitsRight, "0001");
+pulseLength = 350; repeatTransmit = 2; txIntervalMs = 25;
+saveConfig(); applyRfSettings();
+Serial.println(F("OK:RESET_CONFIG"));
+}
+else if (cmd == "PING") {
+Serial.println(F("PONG"));
+}
+else if (cmd.length() > 0) {
+Serial.println(F("ERR:UNKNOWN"));
+}
+}
+
+char serialBuffer[64];
+uint8_t bufferIdx = 0;
+
+void setup() {
+Serial.begin(115200);
+pinMode(LED_PIN, OUTPUT);
+digitalWrite(LED_PIN, LOW);
+
+loadConfig();
+mySwitch.enableTransmit(DATA_PIN);
+applyRfSettings();
+
+Serial.println(F("PTZ_UNO_READY"));
+sendConfig();
+}
+
+void loop() {
+// ---- استقبال الأوامر ----
+while (Serial.available()) {
+char c = Serial.read();
+if (c == '\n' || c == '\r') {
+if (bufferIdx > 0) {
+serialBuffer[bufferIdx] = '\0';
+processCommand(String(serialBuffer));
+bufferIdx = 0;
+}
+} else if (bufferIdx < sizeof(serialBuffer) - 1) {
+serialBuffer[bufferIdx++] = c;
+}
+}
+
+// ---- إرسال RF مستمر أثناء وجود أمر نشط ----
+uint32_t now = millis();
+if (activeCommand.length() > 0 && (now - lastSend) >= (uint32_t)txIntervalMs) {
+lastSend = now;
+transmitDirection();
+}
+}
